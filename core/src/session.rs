@@ -110,6 +110,19 @@ pub enum SessionError {
     MissingUserKeys,
 }
 
+/// Счётчики без содержимого экрана, ключей и пользовательского ввода.
+#[derive(Debug, Default)]
+pub struct VideoStats {
+    pub messages: u64,
+    pub unchanged: u64,
+    pub assembled: u64,
+    pub decoded: u64,
+    pub last_error: Option<String>,
+    pub width: usize,
+    pub height: usize,
+    pub quality: u8,
+}
+
 pub struct Session {
     info: LoginInfo,
     kdf: KdfParams,
@@ -127,6 +140,8 @@ pub struct Session {
     throttle: IFrameThrottle,
     keyboard: Keyboard,
     quality: Option<u8>,
+    video_stats: VideoStats,
+    message_counts: [u64; 256],
     out: Vec<u8>,
 }
 
@@ -165,6 +180,8 @@ impl Session {
             throttle: IFrameThrottle::default(),
             keyboard: Keyboard::new(),
             quality: None,
+            video_stats: VideoStats::default(),
+            message_counts: [0; 256],
             out: Vec::new(),
         };
         session.send(&[cmd::HEART_BEAT, BLADE]);
@@ -209,6 +226,17 @@ impl Session {
         &self.decoder
     }
 
+    pub fn video_stats(&self) -> &VideoStats {
+        &self.video_stats
+    }
+
+    pub fn message_counts(&self) -> impl Iterator<Item = (u8, u64)> + '_ {
+        self.message_counts
+            .iter()
+            .enumerate()
+            .filter_map(|(kind, &count)| (count > 0).then_some((kind as u8, count)))
+    }
+
     /// Ключ для переподключения, если BMC его прислал (`0x40` со 128 байтами).
     pub fn reconnect_key(&self) -> Option<&[u8]> {
         self.reconnect_key.as_deref()
@@ -217,6 +245,7 @@ impl Session {
     pub fn receive(&mut self, data: &[u8], now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         for message in self.deframer.push(data) {
+            self.message_counts[message.kind() as usize] += 1;
             let bytes = message.bytes();
             // [p0, p1, тип, blade, данные…]
             let value = bytes.get(4).copied().unwrap_or(0);
@@ -417,6 +446,7 @@ impl Session {
     }
 
     fn on_video(&mut self, bytes: &[u8], now: Instant, events: &mut Vec<Event>) {
+        self.video_stats.messages += 1;
         let decrypt = |cipher: &[u8]| {
             self.session_key
                 .as_ref()
@@ -429,24 +459,40 @@ impl Session {
             fragment_from_message(bytes, None)
         };
         let Some(fragment) = fragment else {
+            self.video_stats.last_error =
+                Some("не удалось разобрать или расшифровать видеофрагмент".into());
             return self.request_iframe(now);
         };
         let outcome = self.assembler.push(&fragment);
+        self.video_stats.unchanged += u64::from(outcome.unchanged);
         if outcome.request_iframe {
+            self.video_stats.last_error =
+                Some("нарушена последовательность видеофрагментов".into());
             self.request_iframe(now);
         }
         let Some(frame) = outcome.frame else { return };
+        self.video_stats.assembled += 1;
+        self.video_stats.width = frame.width as usize;
+        self.video_stats.height = frame.height as usize;
+        self.video_stats.quality = frame.info & 0x0F;
         let (width, height) = (frame.width as usize, frame.height as usize);
         match self
             .decoder
             .decode(&frame.data, width, height, frame.quality_index())
         {
-            Ok(changed) => events.push(Event::Frame {
-                width,
-                height,
-                changed,
-            }),
-            Err(_) => self.request_iframe(now),
+            Ok(changed) => {
+                self.video_stats.decoded += 1;
+                self.video_stats.last_error = None;
+                events.push(Event::Frame {
+                    width,
+                    height,
+                    changed,
+                });
+            }
+            Err(error) => {
+                self.video_stats.last_error = Some(error.to_string());
+                self.request_iframe(now);
+            }
         }
     }
 }
@@ -706,6 +752,10 @@ mod tests {
             .iter()
             .all(|&p| p == 0x808080));
         assert!(s.take_outgoing().is_empty(), "без I_REQ");
+        assert_eq!(s.video_stats().messages, 2);
+        assert_eq!(s.video_stats().assembled, 1);
+        assert_eq!(s.video_stats().decoded, 1);
+        assert!(s.video_stats().last_error.is_none());
 
         s.mouse(64, 32, input::button::LEFT, 0);
         assert_eq!(
@@ -729,5 +779,35 @@ mod tests {
             payloads(&s.take_outgoing()),
             vec![vec![0x08, 1], vec![0x08, 1]]
         );
+        assert_eq!(s.video_stats().messages, 4);
+        assert_eq!(s.video_stats().decoded, 0);
+        assert!(s.video_stats().last_error.is_some());
+    }
+
+    #[test]
+    fn video_diagnostics_record_decode_error_and_recovery() {
+        let t0 = Instant::now();
+        let mut s = Session::new(info(""), None, t0).unwrap();
+        for (number, payload) in [(1, vec![0xE0]), (2, vec![0, 128, 128, 128])] {
+            for fragment in
+                crate::video::assembler::tests::fragments(number, 64, 64, 0x87, &payload)
+            {
+                s.receive(&incoming(IMAGE_DATA, &fragment), t0);
+            }
+            if number == 1 {
+                assert_eq!(s.video_stats().assembled, 1);
+                assert_eq!(s.video_stats().decoded, 0);
+                assert!(s
+                    .video_stats()
+                    .last_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("неизвестный тип блока"));
+            }
+        }
+        assert_eq!(s.video_stats().messages, 4);
+        assert_eq!(s.video_stats().assembled, 2);
+        assert_eq!(s.video_stats().decoded, 1);
+        assert!(s.video_stats().last_error.is_none());
     }
 }

@@ -6,11 +6,13 @@
 
 use std::time::{Duration, Instant};
 
+use crate::logging;
 use ibmc_core::input::{self, combo, KeyReport};
 use ibmc_core::login::LoginInfo;
 use ibmc_core::session::{CloseReason, Event, PowerCommand, Session};
 use ibmc_core::video::{Decoder, BLOCK_SIZE};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -108,11 +110,28 @@ impl From<PowerAction> for PowerCommand {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UiEvent {
     Connected,
-    Reconnecting { attempt: u32 },
-    Closed { reason: String },
-    Leds { value: u8 },
-    MouseMode { absolute: bool },
-    Quality { value: u8 },
+    Reconnecting {
+        attempt: u32,
+    },
+    Closed {
+        reason: String,
+    },
+    Leds {
+        value: u8,
+    },
+    MouseMode {
+        absolute: bool,
+    },
+    Quality {
+        value: u8,
+    },
+    VideoStatus {
+        messages: u64,
+        unchanged: u64,
+        assembled: u64,
+        decoded: u64,
+        error: Option<String>,
+    },
 }
 
 pub type InputSender = mpsc::UnboundedSender<Input>;
@@ -124,9 +143,10 @@ pub fn spawn(
     host: String,
     frames: Channel<InvokeResponseBody>,
     events: Channel<UiEvent>,
+    session_id: u64,
 ) -> InputSender {
     let (tx, rx) = mpsc::unbounded_channel();
-    tauri::async_runtime::spawn(run(info, host, frames, events, rx));
+    tauri::async_runtime::spawn(run(info, host, frames, events, rx, session_id));
     tx
 }
 
@@ -142,16 +162,23 @@ async fn run(
     frames: Channel<InvokeResponseBody>,
     events: Channel<UiEvent>,
     mut rx: mpsc::UnboundedReceiver<Input>,
+    session_id: u64,
 ) {
     let mut reconnect_key: Option<Vec<u8>> = None;
     let mut attempt = 0;
     loop {
+        logging::event(
+            session_id,
+            "tcp_connect_start",
+            json!({ "host": host, "port": info.kvm_port, "attempt": attempt }),
+        );
         let end = match connect(&host, info.kvm_port).await {
             Ok(stream) => match Session::new(info.clone(), reconnect_key.clone(), Instant::now()) {
                 Ok(session) => {
+                    logging::event(session_id, "tcp_connected", json!({}));
                     let _ = events.send(UiEvent::Connected);
                     let (end, key, got_video) =
-                        drive(stream, session, &frames, &events, &mut rx).await;
+                        drive(stream, session, &frames, &events, &mut rx, session_id).await;
                     if key.is_some() {
                         reconnect_key = key;
                     }
@@ -164,11 +191,22 @@ async fn run(
             },
             Err(e) => End::Lost(e),
         };
+        if let End::Lost(error) = &end {
+            logging::event(session_id, "connection_lost", json!({ "reason": error }));
+        }
         let reason = match end {
-            End::User => return,
+            End::User => {
+                logging::event(
+                    session_id,
+                    "session_closed",
+                    json!({ "reason": "user_or_window_closed" }),
+                );
+                return;
+            }
             End::Server(reason) => describe(reason),
             End::Lost(_) if reconnect_key.is_some() && attempt < RECONNECT_ATTEMPTS => {
                 attempt += 1;
+                logging::event(session_id, "reconnect", json!({ "attempt": attempt }));
                 let _ = events.send(UiEvent::Reconnecting { attempt });
                 // Ввод во время паузы не нужен, но Disconnect должен сработать сразу.
                 let deadline = tokio::time::Instant::now() + RECONNECT_DELAY;
@@ -176,7 +214,10 @@ async fn run(
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => break,
                         input = rx.recv() => match input {
-                            None | Some(Input::Disconnect) => return,
+                            None | Some(Input::Disconnect) => {
+                                logging::event(session_id, "session_closed", json!({ "reason": "user_during_reconnect" }));
+                                return;
+                            },
                             Some(_) => {}
                         },
                     }
@@ -185,6 +226,7 @@ async fn run(
             }
             End::Lost(error) => format!("связь с BMC потеряна: {error}"),
         };
+        logging::event(session_id, "session_closed", json!({ "reason": reason }));
         let _ = events.send(UiEvent::Closed { reason });
         return;
     }
@@ -206,10 +248,14 @@ async fn drive(
     frames: &Channel<InvokeResponseBody>,
     events: &Channel<UiEvent>,
     rx: &mut mpsc::UnboundedReceiver<Input>,
+    session_id: u64,
 ) -> (End, Option<Vec<u8>>, bool) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut got_video = false;
     let mut last_data = Instant::now();
+    let mut next_video_status = last_data + Duration::from_secs(3);
+    let mut received_bytes = 0u64;
+    let mut delivery_errors = 0u64;
     let end = loop {
         let out = session.take_outgoing();
         if !out.is_empty() {
@@ -217,26 +263,37 @@ async fn drive(
                 break End::Lost(e.to_string());
             }
         }
-        let deadline = session.next_deadline().min(last_data + IDLE_TIMEOUT);
+        let deadline = session
+            .next_deadline()
+            .min(last_data + IDLE_TIMEOUT)
+            .min(next_video_status);
         tokio::select! {
             read = stream.read(&mut buf) => match read {
                 Ok(0) => break End::Lost("BMC закрыл соединение".into()),
                 Ok(n) => {
+                    received_bytes += n as u64;
                     last_data = Instant::now();
                     for event in session.receive(&buf[..n], last_data) {
                         match event {
                             Event::Frame { width, height, changed } => {
+                                if !got_video {
+                                    logging::event(session_id, "first_frame_decoded", json!({ "width": width, "height": height, "blocks": changed.len() }));
+                                }
                                 got_video = true;
                                 let bytes = encode_frame(session.decoder(), width, height, &changed);
-                                let _ = frames.send(InvokeResponseBody::Raw(bytes));
+                                if frames.send(InvokeResponseBody::Raw(bytes)).is_err() {
+                                    delivery_errors += 1;
+                                    if delivery_errors == 1 { logging::event(session_id, "frame_delivery_failed", json!({})); }
+                                }
                             }
                             Event::Leds(value) => { let _ = events.send(UiEvent::Leds { value }); }
                             Event::MouseMode(absolute) => {
                                 let _ = events.send(UiEvent::MouseMode { absolute });
                             }
                             Event::Quality(value) => { let _ = events.send(UiEvent::Quality { value }); }
-                            Event::Authenticated => {}
+                            Event::Authenticated => { logging::event(session_id, "kvm_authenticated", json!({})); }
                             Event::Closed(reason) => {
+                                logging::event(session_id, "server_closed", json!({ "reason": describe(reason) }));
                                 return (End::Server(reason), session.reconnect_key().map(<[u8]>::to_vec), got_video);
                             }
                         }
@@ -246,17 +303,48 @@ async fn drive(
             },
             input = rx.recv() => match input {
                 None | Some(Input::Disconnect) => break End::User,
-                Some(input) => apply(&mut session, input),
+                Some(input) => {
+                    match &input {
+                        Input::Refresh => logging::event(session_id, "refresh_requested", json!({})),
+                        Input::Quality { value } => logging::event(session_id, "quality_requested", json!({ "value": value })),
+                        _ => {},
+                    }
+                    apply(&mut session, input);
+                },
             },
             _ = tokio::time::sleep_until(deadline.into()) => {
                 let now = Instant::now();
                 if now >= last_data + IDLE_TIMEOUT {
                     break End::Lost("BMC перестал отвечать".into());
                 }
+                if now >= next_video_status {
+                    let stats = session.video_stats();
+                    let message_counts: std::collections::BTreeMap<_, _> = session.message_counts().map(|(kind, count)| (format!("0x{kind:02x}"), count)).collect();
+                    logging::event(session_id, "video_status", json!({
+                        "received_bytes": received_bytes, "messages": message_counts,
+                        "video_messages": stats.messages, "unchanged": stats.unchanged,
+                        "assembled": stats.assembled, "decoded": stats.decoded,
+                        "width": stats.width, "height": stats.height, "quality": stats.quality,
+                        "last_error": stats.last_error, "delivery_errors": delivery_errors,
+                    }));
+                    let _ = events.send(UiEvent::VideoStatus {
+                        messages: stats.messages,
+                        unchanged: stats.unchanged,
+                        assembled: stats.assembled,
+                        decoded: stats.decoded,
+                        error: stats.last_error.clone(),
+                    });
+                    next_video_status = now + Duration::from_secs(3);
+                }
                 session.poll(now);
             }
         }
     };
+    logging::event(
+        session_id,
+        "tcp_session_end",
+        json!({ "received_bytes": received_bytes, "decoded": session.video_stats().decoded, "last_error": session.video_stats().last_error }),
+    );
     (end, session.reconnect_key().map(<[u8]>::to_vec), got_video)
 }
 
@@ -402,7 +490,7 @@ mod tests {
         let (_tx, rx) = mpsc::unbounded_channel();
         tokio::time::timeout(
             Duration::from_secs(5),
-            run(info, "127.0.0.1".into(), frames, events, rx),
+            run(info, "127.0.0.1".into(), frames, events, rx, 0),
         )
         .await
         .expect("сессия завершилась");
