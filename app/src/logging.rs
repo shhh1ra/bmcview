@@ -78,6 +78,9 @@ impl LogWriter {
     fn append(&mut self, record: &Value) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(record)?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > self.limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "запись превышает лимит журнала"));
+        }
         if self.length > 0 && self.length + bytes.len() as u64 > self.limit {
             self.file.take(); // Windows не позволяет переименовать открытый файл.
             let previous = self.directory.join("bmcview.previous.log");

@@ -236,7 +236,9 @@ fn open_logs() -> Result<(), String> {
     let result = std::process::Command::new("xdg-open")
         .arg(&directory)
         .spawn();
-    result.map(|_| ()).map_err(|error| error.to_string())
+    let mut child = result.map_err(|error| error.to_string())?;
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
 }
 
 fn main() {
