@@ -237,7 +237,9 @@ fn open_logs() -> Result<(), String> {
         .arg(&directory)
         .spawn();
     let mut child = result.map_err(|error| error.to_string())?;
-    std::thread::spawn(move || { let _ = child.wait(); });
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
