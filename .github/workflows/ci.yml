@@ -47,6 +47,9 @@ jobs:
       - name: Сборка UI
         run: npm run build
 
+      - name: Проверка видео и IPC
+        run: npm test
+
       - name: Формат
         run: cargo fmt --all --check
 

@@ -8,6 +8,7 @@ interface AppInfo {
   core_version: string;
   os: string;
   arch: string;
+  log_directory: string | null;
 }
 
 interface Connected {
@@ -27,7 +28,8 @@ type UiEvent =
   | { type: "closed"; reason: string }
   | { type: "leds"; value: number }
   | { type: "mouseMode"; absolute: boolean }
-  | { type: "quality"; value: number };
+  | { type: "quality"; value: number }
+  | { type: "videoStatus"; messages: number; unchanged: number; assembled: number; decoded: number; error: string | null };
 
 type ComboKey = "ctrlShift" | "ctrlEsc" | "ctrlAltDel" | "altTab" | "ctrlSpace";
 
@@ -122,6 +124,23 @@ addressInput.addEventListener("change", () => {
 let trustFingerprint: string | null = null;
 let connected = false;
 
+function reportRenderer(stage: "received" | "rendered" | "error", payload: ArrayBuffer | number[], error?: unknown): void {
+  const isBuffer = payload instanceof ArrayBuffer;
+  const isArray = Array.isArray(payload);
+  const bytes = isBuffer ? payload.byteLength : isArray ? payload.length : 0;
+  const prefix = isBuffer ? new Uint8Array(payload, 0, Math.min(6, bytes)) : isArray ? payload.slice(0, 6) : [];
+  const header = prefix.length === 6 ? new DataView(Uint8Array.from(prefix).buffer) : null;
+  void invoke("report_video", { report: {
+    stage,
+    payloadKind: isBuffer ? "arrayBuffer" : isArray ? "array" : "other",
+    bytes,
+    width: header?.getUint16(0, true) ?? null,
+    height: header?.getUint16(2, true) ?? null,
+    blocks: header?.getUint16(4, true) ?? null,
+    error: stage !== "error" ? null : error instanceof TypeError ? "typeError" : error instanceof RangeError ? "rangeError" : "other",
+  } }).catch(() => console.warn("Не удалось записать диагностику отрисовщика"));
+}
+
 function showLoginError(text: string | null): void {
   loginError.hidden = text === null;
   loginError.textContent = text ?? "";
@@ -133,8 +152,32 @@ async function connect(): Promise<void> {
   connectButton.disabled = true;
   connectButton.textContent = "Подключение…";
 
-  const frames = new Channel<ArrayBuffer>();
-  frames.onmessage = drawFrame;
+  const frames = new Channel<ArrayBuffer | number[]>();
+  let receivedLogged = false;
+  let renderedLogged = false;
+  let errorLogged = false;
+  frames.onmessage = (payload) => {
+    if (!receivedLogged) {
+      receivedLogged = true;
+      reportRenderer("received", payload);
+    }
+    try {
+      drawFrame(payload);
+      if (!renderedLogged) {
+        renderedLogged = true;
+        reportRenderer("rendered", payload);
+      }
+    } catch (error) {
+      if (!errorLogged) {
+        errorLogged = true;
+        reportRenderer("error", payload, error);
+      }
+      setStatus("ошибка видео");
+      stageMessage.hidden = false;
+      stageMessage.textContent = `Ошибка отображения видео: ${String(error)}`;
+      console.error("Ошибка отображения видео", error);
+    }
+  };
   const events = new Channel<UiEvent>();
   events.onmessage = onEvent;
 
@@ -220,7 +263,7 @@ function send(input: Input): void {
 function onEvent(event: UiEvent): void {
   switch (event.type) {
     case "connected":
-      setStatus("на связи");
+      if (!canvas.width || !canvas.height) setStatus("ожидание видео");
       break;
     case "reconnecting":
       setStatus(`переподключение (${event.attempt})…`);
@@ -240,6 +283,21 @@ function onEvent(event: UiEvent): void {
     case "quality":
       qualitySelect.value = String(event.value);
       break;
+    case "videoStatus": {
+      const counts = `Видеопакетов: ${event.messages}; без изменений: ${event.unchanged}; собрано кадров: ${event.assembled}; декодировано: ${event.decoded}.`;
+      statusLabel.title = counts + (event.error ? ` Последняя ошибка: ${event.error}` : "");
+      if (!stageMessage.hidden && !stageMessage.textContent?.startsWith("Ошибка отображения видео:")) {
+        const reason = event.decoded > 0
+          ? "Кадры декодированы, но ещё не отображены."
+          : event.error
+            ? `Ошибка обработки видео: ${event.error}.`
+            : event.messages === 0
+              ? "Соединение открыто, BMC ещё не прислал видеопакеты."
+              : "Видео поступает, ожидается полный кадр.";
+        stageMessage.textContent = `${reason} ${counts}`;
+      }
+      break;
+    }
   }
 }
 
@@ -249,7 +307,9 @@ const BLOCK = 64;
 const BLOCK_BYTES = BLOCK * BLOCK * 4;
 
 /** Формат — `encode_frame` в app/src/console.rs. */
-function drawFrame(buffer: ArrayBuffer): void {
+function drawFrame(payload: ArrayBuffer | number[]): void {
+  // При запасном IPC через postMessage Tauri возвращает JSON-массив байтов.
+  const buffer = payload instanceof ArrayBuffer ? payload : Uint8Array.from(payload).buffer;
   const view = new DataView(buffer);
   const width = view.getUint16(0, true);
   const height = view.getUint16(2, true);
@@ -259,7 +319,6 @@ function drawFrame(buffer: ArrayBuffer): void {
     canvas.height = height;
     applyScale();
   }
-  stageMessage.hidden = true;
   let offset = 6;
   for (let i = 0; i < count; i++) {
     const x = view.getUint16(offset, true);
@@ -269,6 +328,8 @@ function drawFrame(buffer: ArrayBuffer): void {
     ctx.putImageData(new ImageData(pixels, BLOCK, BLOCK), x, y);
     offset += BLOCK_BYTES;
   }
+  stageMessage.hidden = true;
+  setStatus("на связи");
 }
 
 // ---------- масштаб ----------
@@ -578,10 +639,27 @@ async function showBuildInfo(): Promise<void> {
   try {
     const info = await invoke<AppInfo>("app_info");
     target.textContent = `v${info.version} · ядро ${info.core_version} · ${info.os}/${info.arch}`;
+    for (const button of document.querySelectorAll<HTMLButtonElement>("[data-open-logs]")) {
+      button.title = info.log_directory ?? "Не удалось открыть журнал";
+      button.disabled = info.log_directory === null;
+    }
   } catch (err) {
     // Вне Tauri (vite dev в обычном браузере) IPC нет — это нормально.
     target.textContent = `нет связи с ядром: ${String(err)}`;
   }
+}
+
+for (const button of document.querySelectorAll<HTMLButtonElement>("[data-open-logs]")) {
+  button.addEventListener("click", () => {
+    void invoke("open_logs").catch((error) => {
+      if (connected) {
+        stageMessage.hidden = false;
+        stageMessage.textContent = `Не удалось открыть папку логов: ${String(error)}`;
+      } else {
+        showLoginError(`Не удалось открыть папку логов: ${String(error)}`);
+      }
+    });
+  });
 }
 
 fillRecent();
